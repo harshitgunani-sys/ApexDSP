@@ -1,0 +1,432 @@
+name: Build ApexDSP APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Write ApexDSP Android project files
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/apexdsp/master/dsp
+          mkdir -p app/src/main/java/com/apexdsp/master/audio
+
+          cat << '__EOF__' > settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "ApexDSP"
+          include(":app")
+          __EOF__
+
+          cat << '__EOF__' > build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          __EOF__
+
+          cat << '__EOF__' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          __EOF__
+
+          cat << '__EOF__' > app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.apexdsp.master"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.apexdsp.master"
+                  minSdk = 28
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0.0"
+              }
+
+              buildFeatures {
+                  compose = true
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
+              implementation(composeBom)
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material:material-icons-extended")
+          }
+          __EOF__
+
+          cat << '__EOF__' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="ApexDSP"
+                  android:supportsRtl="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".dsp.ApexDspService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+              </application>
+          </manifest>
+          __EOF__
+
+          cat << '__EOF__' > app/src/main/java/com/apexdsp/master/dsp/Presets.kt
+          package com.apexdsp.master.dsp
+
+          import kotlin.math.log10
+          import kotlin.math.max
+
+          data class MacroState(
+              val spatialWidth: Int = 78,
+              val dynamicPunch: Int = 72,
+              val vocalLift: Int = 64,
+              val fatigueGuard: Int = 58
+          )
+
+          data class MasteringPreset(
+              val id: String,
+              val name: String,
+              val deviceTag: String,
+              val summary: String,
+              val macros: MacroState,
+              val preEqGains: FloatArray,
+              val postEqGains: FloatArray,
+              val mbcBands: List<MbcBandParams>,
+              val limiter: LimiterParams,
+              val virtualizerStrength: Short
+          )
+
+          fun interpolateAnchors(centers: FloatArray, anchors: List<Pair<Float, Float>>): FloatArray {
+              val sorted = anchors.sortedBy { it.first }
+              return FloatArray(centers.size) { idx ->
+                  val f = centers[idx]
+                  when {
+                      f <= sorted.first().first -> sorted.first().second
+                      f >= sorted.last().first -> sorted.last().second
+                      else -> {
+                          var result = 0f
+                          val logF = log10(f)
+                          for (i in 0 until sorted.lastIndex) {
+                              val (f0, g0) = sorted[i]
+                              val (f1, g1) = sorted[i + 1]
+                              if (f in f0..f1) {
+                                  val t = (logF - log10(f0)) / (log10(f1) - log10(f0))
+                                  val s = t * t * (3f - 2f * t)
+                                  result = g0 + (g1 - g0) * s
+                                  break
+                              }
+                          }
+                          result
+                      }
+                  }
+              }
+          }
+
+          fun calculateAutoHeadroomDb(state: DspState): Float {
+              val maxPre = max(0f, state.preEqGains.maxOrNull() ?: 0f)
+              val maxPost = max(
+                  0f,
+                  state.postEqGains.indices.maxOfOrNull { state.postEqGains[it] + state.adaptiveOffsets.getOrElse(it) { 0f } } ?: 0f
+              )
+              val maxMbc = max(0f, state.mbcBands.filter { it.enabled }.maxOfOrNull { it.postGainDb } ?: 0f)
+              val combined = (maxPre + maxPost * 0.75f + maxMbc * 0.55f) * 0.85f
+              return if (combined <= 0.25f) 0f else (-(combined + 0.5f)).coerceIn(-14f, 0f)
+          }
+
+          val ALL_PRESETS: List<MasteringPreset> = listOf(
+              MasteringPreset(
+                  id = "spatial-cinema",
+                  name = "Spatial Cinema",
+                  deviceTag = "Wide Soundstage",
+                  summary = "Wide spatializer, deep dynamic sub-bass, crisp dialogue MBC, smooth treble.",
+                  macros = MacroState(78, 72, 64, 58),
+                  preEqGains = interpolateAnchors(PRE_EQ_CENTERS, listOf(20f to 3.2f, 45f to 3.8f, 80f to 2.2f, 350f to -0.8f, 2800f to 1.8f, 5500f to -0.6f, 20000f to 0.6f)),
+                  postEqGains = interpolateAnchors(POST_EQ_CENTERS, listOf(31.5f to 1.5f, 63f to 1.0f, 250f to -0.5f, 2000f to 1.2f, 8000f to -0.2f, 16000f to 0.5f)),
+                  mbcBands = listOf(
+                      MbcBandParams(110f, -21f, 2.8f, 25f, 160f, 1.8f),
+                      MbcBandParams(400f, -19f, 2.0f, 22f, 140f, 0.2f),
+                      MbcBandParams(2500f, -20f, 2.6f, 12f, 115f, 1.4f),
+                      MbcBandParams(7500f, -23f, 4.0f, 3.5f, 70f, -0.6f),
+                      MbcBandParams(20000f, -22f, 2.2f, 7f, 95f, 0.4f)
+                  ),
+                  limiter = LimiterParams(true, -1.5f, 1.5f, 65f, 16f),
+                  virtualizerStrength = 780
+              ),
+              MasteringPreset(
+                  id = "studio-clarity",
+                  name = "Studio Clarity (Salnotes Zero)",
+                  deviceTag = "IEM Reference",
+                  summary = "-0.6 dB/oct warm tilt Pre-EQ, gentle 3-6 kHz de-esser MBC, Virtualizer off.",
+                  macros = MacroState(0, 38, 45, 62),
+                  preEqGains = interpolateAnchors(PRE_EQ_CENTERS, listOf(20f to 2.8f, 100f to 1.4f, 1000f to -0.4f, 4000f to -1.8f, 10000f to -2.0f, 20000f to -2.6f)),
+                  postEqGains = FloatArray(10),
+                  mbcBands = listOf(
+                      MbcBandParams(110f, -16f, 1.6f, 32f, 150f, 0.2f),
+                      MbcBandParams(400f, -18f, 1.5f, 24f, 130f, 0.0f),
+                      MbcBandParams(2500f, -18f, 1.6f, 16f, 110f, 0.2f),
+                      MbcBandParams(7500f, -22f, 3.4f, 4.5f, 80f, -0.5f),
+                      MbcBandParams(20000f, -19f, 1.6f, 10f, 100f, 0.0f)
+                  ),
+                  limiter = LimiterParams(true, -1.0f, 1.0f, 50f, 18f),
+                  virtualizerStrength = 0
+              ),
+              MasteringPreset(
+                  id = "speaker-power",
+                  name = "Speaker Power (SoundDrum 1)",
+                  deviceTag = "Small BT Speaker",
+                  summary = "85 Hz high-pass sub-bass cut to prevent driver distortion, dynamic vocal lift, firm Limiter.",
+                  macros = MacroState(32, 68, 74, 66),
+                  preEqGains = interpolateAnchors(PRE_EQ_CENTERS, listOf(20f to -12f, 40f to -11f, 63f to -7.2f, 80f to -3.2f, 140f to 2.2f, 3200f to 2.4f, 20000f to -0.5f)),
+                  postEqGains = interpolateAnchors(POST_EQ_CENTERS, listOf(31.5f to -2.0f, 125f to 1.2f, 2000f to 1.6f, 16000f to 0.0f)),
+                  mbcBands = listOf(
+                      MbcBandParams(110f, -24f, 4.5f, 8f, 90f, -1.2f),
+                      MbcBandParams(400f, -21f, 3.0f, 14f, 110f, 1.4f),
+                      MbcBandParams(2500f, -22f, 3.2f, 10f, 95f, 1.8f),
+                      MbcBandParams(7500f, -24f, 4.4f, 3.0f, 65f, -0.4f),
+                      MbcBandParams(20000f, -21f, 2.5f, 6f, 85f, 0.6f)
+                  ),
+                  limiter = LimiterParams(true, -2.8f, 0.6f, 55f, 20f),
+                  virtualizerStrength = 320
+              ),
+              MasteringPreset(
+                  id = "late-night",
+                  name = "Late-Night Leveler",
+                  deviceTag = "Low Volume DRC",
+                  summary = "Stronger MBC leveling so quiet details remain audible without loud spikes.",
+                  macros = MacroState(22, 50, 68, 84),
+                  preEqGains = interpolateAnchors(PRE_EQ_CENTERS, listOf(20f to 2.2f, 50f to 2.5f, 1600f to 1.2f, 5000f to -1.4f, 20000f to -0.8f)),
+                  postEqGains = interpolateAnchors(POST_EQ_CENTERS, listOf(63f to 1.4f, 2000f to 1.2f, 8000f to -0.8f, 16000f to 0f)),
+                  mbcBands = listOf(
+                      MbcBandParams(110f, -27f, 4.0f, 18f, 160f, 2.2f),
+                      MbcBandParams(400f, -28f, 4.2f, 14f, 140f, 1.8f),
+                      MbcBandParams(2500f, -29f, 4.5f, 10f, 120f, 2.6f),
+                      MbcBandParams(7500f, -28f, 6.0f, 2.5f, 70f, -0.8f),
+                      MbcBandParams(20000f, -27f, 3.8f, 6f, 100f, 1.2f)
+                  ),
+                  limiter = LimiterParams(true, -4.2f, 0.8f, 85f, 20f),
+                  virtualizerStrength = 220
+              ),
+              MasteringPreset(
+                  id = "live-stage",
+                  name = "Live Music Stage",
+                  deviceTag = "Concert Dynamics",
+                  summary = "Moderate spatial width + punchy dynamic warmth.",
+                  macros = MacroState(54, 76, 52, 44),
+                  preEqGains = interpolateAnchors(PRE_EQ_CENTERS, listOf(20f to 1.8f, 50f to 2.4f, 220f to 1.0f, 2500f to 1.0f, 10000f to 1.4f, 20000f to 0.6f)),
+                  postEqGains = interpolateAnchors(POST_EQ_CENTERS, listOf(63f to 1.2f, 125f to 0.8f, 8000f to 1.0f, 16000f to 0.8f)),
+                  mbcBands = listOf(
+                      MbcBandParams(110f, -20f, 2.5f, 30f, 135f, 1.6f),
+                      MbcBandParams(400f, -21f, 2.4f, 22f, 120f, 1.0f),
+                      MbcBandParams(2500f, -19f, 2.1f, 15f, 110f, 0.6f),
+                      MbcBandParams(7500f, -21f, 3.0f, 5f, 80f, -0.2f),
+                      MbcBandParams(20000f, -20f, 1.8f, 8f, 95f, 1.0f)
+                  ),
+                  limiter = LimiterParams(true, -1.2f, 1.2f, 60f, 14f),
+                  virtualizerStrength = 540
+              )
+          )
+          __EOF__
+
+          cat << '__EOF__' > app/src/main/java/com/apexdsp/master/dsp/ApexDspEngine.kt
+          package com.apexdsp.master.dsp
+
+          import android.media.audiofx.DynamicsProcessing
+          import android.media.audiofx.Virtualizer
+          import android.util.Log
+          import kotlin.math.sqrt
+
+          data class MbcBandParams(
+              val cutoffHz: Float,
+              val thresholdDb: Float,
+              val ratio: Float,
+              val attackMs: Float,
+              val releaseMs: Float,
+              val postGainDb: Float,
+              val enabled: Boolean = true
+          )
+
+          data class LimiterParams(
+              val enabled: Boolean = true,
+              val thresholdDb: Float = -1.5f,
+              val attackMs: Float = 1.5f,
+              val releaseMs: Float = 65f,
+              val ratio: Float = 16f
+          )
+
+          data class DspState(
+              val masterBypass: Boolean = false,
+              val autoHeadroom: Boolean = true,
+              val manualPreAmpDb: Float = 0f,
+              val preEqGains: FloatArray = FloatArray(31),
+              val postEqGains: FloatArray = FloatArray(10),
+              val adaptiveOffsets: FloatArray = FloatArray(10),
+              val mbcBands: List<MbcBandParams> = defaultMbcBands(),
+              val limiter: LimiterParams = LimiterParams(),
+              val virtualizerStrength: Short = 0
+          )
+
+          fun computeUpperEdgeCutoffs(centers: FloatArray, maxHz: Float = 20000f): FloatArray {
+              return FloatArray(centers.size) { idx ->
+                  if (idx == centers.lastIndex) maxHz
+                  else sqrt(centers[idx] * centers[idx + 1]).coerceAtMost(maxHz)
+              }
+          }
+
+          val PRE_EQ_CENTERS = floatArrayOf(
+              20f, 25f, 31.5f, 40f, 50f, 63f, 80f, 100f, 125f, 160f,
+              200f, 250f, 315f, 400f, 500f, 630f, 800f, 1000f, 1250f, 1600f,
+              2000f, 2500f, 3150f, 4000f, 5000f, 6300f, 8000f, 10000f, 12500f, 16000f, 20000f
+          )
+          val POST_EQ_CENTERS = floatArrayOf(
+              31.5f, 63f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f
+          )
+
+          fun defaultMbcBands(): List<MbcBandParams> = listOf(
+              MbcBandParams(110f, -18f, 2.2f, 28f, 140f, 0.5f),
+              MbcBandParams(400f, -20f, 2.0f, 20f, 130f, 0.0f),
+              MbcBandParams(2500f, -19f, 2.3f, 14f, 110f, 0.5f),
+              MbcBandParams(7500f, -22f, 3.8f, 4f, 75f, -0.3f),
+              MbcBandParams(20000f, -21f, 2.0f, 8f, 95f, 0.3f)
+          )
+
+          class ApexDspEngine(val audioSessionId: Int, val packageName: String) {
+              private var dp: DynamicsProcessing? = null
+              private var virtualizer: Virtualizer? = null
+              private val preCutoffs = computeUpperEdgeCutoffs(PRE_EQ_CENTERS)
+              private val postCutoffs = computeUpperEdgeCutoffs(POST_EQ_CENTERS)
+
+              var initStatus: String = "Pending"
+                  private set
+
+              fun attach(state: DspState): Boolean {
+                  return try {
+                      val config = DynamicsProcessing.Config.Builder(
+                          DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                          2,
+                          true, 31,
+                          true, 5,
+                          true, 10,
+                          true
+                      ).build()
+
+                      val processor = DynamicsProcessing(0, audioSessionId, config)
+                      dp = processor
+                      processor.enabled = !state.masterBypass
+
+                      try {
+                          virtualizer = Virtualizer(0, audioSessionId).also { v ->
+                              if (v.hasControl()) {
+                                  v.enabled = !state.masterBypass && state.virtualizerStrength > 0
+                              }
+                          }
+                      } catch (t: Throwable) {
+                          Log.w("ApexDSP", "Virtualizer unsupported on session $audioSessionId: ${t.message}")
+                      }
+
+                      apply(state)
+                      initStatus = "Attached ($packageName · Session $audioSessionId)"
+                      true
+                  } catch (t: Throwable) {
+                      initStatus = "Fallback: ${t.javaClass.simpleName}"
+                      Log.e("ApexDSP", "DynamicsProcessing failed on session $audioSessionId", t)
+                      false
+                  }
+              }
+
+              fun apply(state: DspState) {
+                  val processor = dp ?: return
+                  try {
+                      processor.enabled = !state.masterBypass
+                      val gainDb = if (state.autoHeadroom) calculateAutoHeadroomDb(state) else state.manualPreAmpDb
+                      processor.setInputGainAllChannelsTo(gainDb.coerceIn(-16f, 6f))
+
+                      for (i in 0 until 31) {
+                          val band = DynamicsProcessing.EqBand(true, preCutoffs[i], state.preEqGains[i].coerceIn(-12f, 12f))
+                          processor.setPreEqBandAllChannelsTo(i, band)
+                      }
+
+                      state.mbcBands.forEachIndexed { i, p ->
+                          val band = DynamicsProcessing.MbcBand(
+                              p.enabled, p.cutoffHz, p.attackMs, p.releaseMs,
+                              p.ratio, p.thresholdDb, 6f, -60f, 1f, 0f, p.postGainDb
+                          )
+                          processor.setMbcBandAllChannelsTo(i, band)
+                      }
+
+                      for (i in 0 until 10) {
+                          val combined = (state.postEqGains[i] + state.adaptiveOffsets[i]).coerceIn(-12f, 12f)
+                          val band = DynamicsProcessing.EqBand(true, postCutoffs[i], combined)
+                          processor.setPostEqBandAllChannelsTo(i, band)
+                      }
+
+                      val lim = state.limiter
+                      val limiter = DynamicsProcessing.Limiter(
+                          true, lim.enabled, 0, lim.attackMs, lim.releaseMs, lim.ratio, lim.thresholdDb, 0f
+                      )
+                      processor.setLimiterAllChannelsTo(limiter)
+
+                      virtualizer?.let { v ->
+                          if (v.hasControl() && v.strengthSupported) {
+                              v.setStrength(state.virtualizerStrength.toInt().coerceIn(0, 1000).toShort())
+                              v.enabled = !state.masterBypass && state.virtualizerStrength > 0
+                          }
+                      }
+           
